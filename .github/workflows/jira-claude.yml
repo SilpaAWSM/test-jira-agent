@@ -1,0 +1,81 @@
+name: AI ticket implementation
+
+on:
+  repository_dispatch:
+    types: [jira_ticket_assigned]
+
+jobs:
+  implement:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+
+      - name: Install dependencies
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Fetch Jira ticket
+        id: jira
+        env:
+          ATLASSIAN_SITE_NAME: ${{ secrets.ATLASSIAN_SITE_NAME }}
+          ATLASSIAN_USER_EMAIL: ${{ secrets.ATLASSIAN_USER_EMAIL }}
+          ATLASSIAN_API_TOKEN: ${{ secrets.ATLASSIAN_API_TOKEN }}
+          ISSUE_KEY: ${{ github.event.client_payload.issue_key }}
+        run: |
+          TICKET=$(curl -s \
+            -u "$ATLASSIAN_USER_EMAIL:$ATLASSIAN_API_TOKEN" \
+            -H "Accept: application/json" \
+            "https://${ATLASSIAN_SITE_NAME}.atlassian.net/rest/api/2/issue/${ISSUE_KEY}")
+
+          SUMMARY=$(echo "$TICKET" | jq -r '.fields.summary // "No summary"')
+          DESCRIPTION=$(echo "$TICKET" | jq -r '.fields.description // "No description"')
+
+          echo "summary=$SUMMARY" >> $GITHUB_OUTPUT
+          {
+            echo "description<<JIRA_EOF"
+            echo "$DESCRIPTION"
+            echo "JIRA_EOF"
+          } >> $GITHUB_OUTPUT
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Implement Jira ticket ${{ github.event.client_payload.issue_key }}.
+
+            Title: ${{ steps.jira.outputs.summary }}
+
+            Description:
+            ${{ steps.jira.outputs.description }}
+
+            Do the following in order — do not explore beyond what is needed:
+            1. Read CLAUDE.md for conventions.
+            2. Read src/Utils/ErrorHandler.php to understand the code style.
+            3. Create the new file(s) described in the ticket under src/ and tests/.
+            4. Run `composer test` — fix any failures before continuing.
+            5. Create a branch named feature/${{ github.event.client_payload.issue_key }}-impl.
+            6. Commit all changes and open a draft pull request titled [${{ github.event.client_payload.issue_key }}] ${{ steps.jira.outputs.summary }}.
+          claude_args: "--max-turns 50 --model claude-sonnet-4-6"
+          settings: ${{ vars.CLAUDE_SETTINGS_JSON }}
+          show_full_output: "true"
+
+      - name: Notify Teams
+        if: success()
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          [ -z "$TEAMS_WEBHOOK_URL" ] && exit 0
+          curl -s -H "Content-Type: application/json" \
+            -d "{\"text\": \"Claude opened a draft PR for ${{ github.event.client_payload.issue_key }} — check GitHub for review.\"}" \
+            "$TEAMS_WEBHOOK_URL"
